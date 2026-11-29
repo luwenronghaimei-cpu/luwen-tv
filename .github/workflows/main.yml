@@ -14,9 +14,6 @@ concurrency:
   group: rules-update
   cancel-in-progress: false
 
-env:
-  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true  # 修复 Node.js 版本警告
-
 defaults:
   run:
     shell: bash            # 显式指定后默认带 -eo pipefail，管道中任一命令失败即报错
@@ -35,7 +32,7 @@ jobs:
     steps:
       # ── 1. 检出仓库 ──────────────────────────────────────────
       - name: 检出仓库
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
         with:
           token: ${{ secrets.PAT_TOKEN }}   # 用 PAT 检出，后续 git push 自动复用该凭据
 
@@ -55,12 +52,12 @@ jobs:
             local github_url="https://raw.githubusercontent.com/hagezi/dns-blocklists/main/${path}"
             local gitlab_url="https://gitlab.com/hagezi/mirror/-/raw/main/dns-blocklists/${path}"
             echo "尝试从 GitHub 下载: ${github_url}"
-            if curl $CURL_OPTS "${github_url}" -o "${output}"; then
+            if curl $CURL_OPTS "${github_url}" -o "${output}" && [[ -s "${output}" ]]; then
               echo "✅ GitHub 下载成功"
               return 0
             fi
             echo "::warning::GitHub 不可用，切换到 GitLab 镜像: ${gitlab_url}"
-            if curl $CURL_OPTS "${gitlab_url}" -o "${output}"; then
+            if curl $CURL_OPTS "${gitlab_url}" -o "${output}" && [[ -s "${output}" ]]; then
               echo "✅ GitLab 镜像下载成功"
               return 0
             fi
@@ -73,10 +70,6 @@ jobs:
             local path="$1" dst="$2"
             local tmp="${dst%.srs}.txt"
             download_hagezi "$path" "$tmp"
-            if [[ ! -s "$tmp" ]]; then
-              echo "::error::下载的文件为空: ${path}"
-              return 1
-            fi
             sing-box rule-set convert --type adguard "$tmp" -o "$dst"
             mv "$dst" "$RULES_DIR/"
           }
@@ -195,7 +188,7 @@ jobs:
         run: |
           git config user.name  "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add rules/
+          git add -- 'rules/*.srs'
           if git diff --cached --quiet; then
             echo "规则文件无变化，跳过提交。"
             exit 0
@@ -209,6 +202,7 @@ jobs:
       - name: 汇总构建结果
         if: always()
         env:
+          JOB_STATUS: ${{ job.status }}
           STEPS_JSON: ${{ toJSON(steps) }}
         run: |
           {
@@ -219,9 +213,18 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
           failed=$(jq -r 'to_entries[] | select(.value.outcome == "failure") | .key' <<<"$STEPS_JSON" | xargs)
+          has_error=0
           if [[ -n "$failed" ]]; then
             echo "::error::以下规则生成失败（已保留旧版本）: ${failed}"
             echo "**❌ 失败的规则:** ${failed}" >> "$GITHUB_STEP_SUMMARY"
+            has_error=1
+          fi
+          if [[ "$JOB_STATUS" != "success" ]]; then
+            echo "::error::前置或提交步骤异常（job.status=${JOB_STATUS}）"
+            echo "**❌ 工作流异常终止（状态: ${JOB_STATUS}）**" >> "$GITHUB_STEP_SUMMARY"
+            has_error=1
+          fi
+          if [[ "$has_error" -ne 0 ]]; then
             exit 1
           fi
           echo "**✅ 全部规则生成成功**" >> "$GITHUB_STEP_SUMMARY"
